@@ -77,6 +77,8 @@ class MonitorActivity : ComponentActivity() {
     }
     private fun idle(message: String) {
         screen.frame = null
+        album = false
+        viewRevision++
         screen.reset()
         rawStill = null
         empty.isVisible = true
@@ -122,7 +124,7 @@ class MonitorActivity : ComponentActivity() {
             }
         } else key("回看") { showAlbum(true) }
         key("${screen.ratio.toString().removeSuffix(".0")}×", screen.ratio != 1f) {
-            val values = floatArrayOf(1f, 1.33f, 1.5f, 1.8f, 2f)
+            val values = listOf(1f, 1.33f, 1.5f, 1.8f, 2f)
             android.app.AlertDialog.Builder(this).setTitle("反挤压倍率")
                 .setSingleChoiceItems(arrayOf("1× 原始画面","1.33×","1.5×","1.8×","2×"),
                     values.indexOf(screen.ratio)) { dialog, i ->
@@ -159,7 +161,7 @@ class MonitorActivity : ComponentActivity() {
             peak = prefs.getBoolean("peak", false)
             zebra = prefs.getBoolean("zebra", false)
             histogram = prefs.getBoolean("hist", false)
-            tap = { if (!empty.isVisible) bar(!top.isVisible) }
+            tap = { if (!empty.isVisible) bar(!this@MonitorActivity.top.isVisible) }
         }
         autoReview = prefs.getBoolean("auto", false)
         root.addView(screen, FrameLayout.LayoutParams(-1,-1))
@@ -414,6 +416,7 @@ class MonitorActivity : ComponentActivity() {
                         }
                     }
                     rawStill = null
+                    if (!album) { state.text = "正在恢复取景…"; stats.text = "" }
                     drainEvents = true
                     continue
                 }

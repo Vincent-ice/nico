@@ -104,16 +104,40 @@ class MonitorActivity : ComponentActivity() {
             // The baseline monitor never requests PC control. Only the explicit PC test does.
             var pc = false
             var appPath = 0
-            suspend fun readApp(): Int? {
+            // DeviceInfo: log only relevant operation flags, never serial numbers.
+            suspend fun capabilities() {
+                val data = s.getDeviceInfo()
                 try {
-                    val raw = s.getDevicePropValue(0xD1F0)
-                    val value = raw.singleOrNull()?.toInt()?.and(255)
-                    log("D1F0 = ${value ?: "?"}")
-                    return value
-                } catch (e: PtpResponseException) {
-                    log("D1F0 RC 0x${e.code.toString(16)}")
-                    return null
+                    val buf = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    buf.position(8)
+                    val chars = buf.get().toInt() and 255
+                    buf.position(11 + chars * 2)
+                    val count = buf.int
+                    require(count in 0..(buf.remaining() / 2))
+                    val ops = List(count) { buf.short.toInt() and 65535 }.toSet()
+                    val flags = listOf(0x9435, 0x90C2, 0x9201, 0x920A, 0x920B, 0x9439)
+                    log("1001 OP " + flags.joinToString(" ") {
+                        it.toString(16) + if (it in ops) "+" else "-"
+                    })
+                } catch (e: RuntimeException) {
+                    log("1001 格式未知 len=${data.size}")
                 }
+            }
+            suspend fun snapshot(stage: String) {
+                suspend fun prop(code: Int, size: Int): String {
+                    return try {
+                        val raw = s.getDevicePropValue(code)
+                        if (raw.size != size) "len=${raw.size}"
+                        else if (size == 1) (raw[0].toInt() and 255).toString()
+                        else "0x" + (s.decodeUint32(raw) and 0xffffffffL).toString(16).padStart(8, '0')
+                    } catch (e: PtpResponseException) {
+                        "RC=" + e.code.toString(16)
+                    }
+                }
+                val mask = prop(0xD0A4, 4)
+                val selector = prop(0xD1A6, 1)
+                val cameraLv = prop(0xD1B8, 1)
+                log("$stage D0A4=$mask D1A6=$selector D1B8=$cameraLv")
             }
             var frames = 0
             var misses = 0
@@ -154,31 +178,15 @@ class MonitorActivity : ComponentActivity() {
                 check(withContext(Dispatchers.IO) { transport.open() }) { "USB open failed" }
                 opened = ok("Open", s.openSession().code)
                 if (!opened) return@launch
+                capabilities()
                 while (isActive) {
                     val action = if (live) commands.tryReceive().getOrNull() else commands.receive()
                     when (action) {
-                        "应用模式 9435" -> switchApp(true)
-                        "PC 接管" -> switchPc(true)
-                        "归还机身" -> switchPc(false)
-                        "退出应用模式" -> switchApp(false)
-                        "REC 诊断" -> {
-                            readApp()
-                            val stage = (if (pc) "PC" else "机身") + (if (appPath != 0) "+9435" else "") + (if (live) "/LV" else "/待机")
-                            try {
-                                // Nikon MovRecProhibitCondition is a little-endian UINT32.
-                                // Keep unknown bits intact. No application mode or property writes.
-                                val raw = s.getDevicePropValue(0xD0A4)
-                                if (raw.size == 4) {
-                                    val mask = s.decodeUint32(raw) and 0xffffffffL
-                                    val bits = (0..31).filter { (mask and (1L shl it)) != 0L }
-                                    log("$stage D0A4\n0x${mask.toString(16).padStart(8, '0')}\nbit $bits")
-                                } else {
-                                    log("$stage D0A4 长度 ${raw.size}")
-                                }
-                            } catch (e: PtpResponseException) {
-                                log("$stage D0A4 返回 0x${e.code.toString(16)}")
-                            }
-                        }
+                        "应用模式 9435" -> { switchApp(true); snapshot("9435请求后") }
+                        "PC 接管" -> { switchPc(true); snapshot("接管请求后") }
+                        "归还机身" -> { switchPc(false); snapshot("归还请求后") }
+                        "退出应用模式" -> { switchApp(false); snapshot("退出请求后") }
+                        "REC 诊断" -> snapshot(if (live) "LV" else "待机")
                         "断开" -> break
                         "停止取景" -> stopStream()
                         "A 直接取景" -> {
@@ -208,7 +216,10 @@ class MonitorActivity : ComponentActivity() {
                                 if (aspect != frameAspect) { frameAspect = aspect; fit() }
                                 preview.setImageBitmap(bitmap)
                                 frames += 1
-                                if (frames == 1) log("首帧 ${ratio}×")
+                                if (frames == 1) {
+                                    log("首帧 ${ratio}×")
+                                    snapshot("首帧后")
+                                }
                             }
                             delay(80)
                         }

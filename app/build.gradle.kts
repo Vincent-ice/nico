@@ -17,7 +17,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.haecksenwerk.nico"
+        applicationId = "com.haecksenwerk.nico.z30"
         minSdk = 24
         targetSdk = 37
         versionCode = 6

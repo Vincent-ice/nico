@@ -55,7 +55,7 @@ class MonitorActivity : ComponentActivity() {
         status = TextView(this).apply { setTextColor(-1); textSize = 13f }
         panel.addView(status)
         log("连接后先观察机身")
-        for (name in listOf("连接", "A 直接取景", "B PC 取景", "归还控制", "停止取景", "断开", "2× / 1×")) {
+        for (name in listOf("连接", "A 直接取景", "REC 诊断", "停止取景", "断开", "2× / 1×", "B PC 取景", "归还控制")) {
             panel.addView(Button(this).apply {
                 text = name
                 setOnClickListener {
@@ -115,6 +115,23 @@ class MonitorActivity : ComponentActivity() {
                 while (isActive) {
                     val action = if (live) commands.tryReceive().getOrNull() else commands.receive()
                     when (action) {
+                        "REC 诊断" -> {
+                            val stage = (if (pc) "PC" else "机身") + (if (live) "/LV" else "/待机")
+                            try {
+                                // Nikon MovRecProhibitCondition is a little-endian UINT32.
+                                // Keep unknown bits intact. No application mode or property writes.
+                                val raw = s.getDevicePropValue(0xD0A4)
+                                if (raw.size == 4) {
+                                    val mask = s.decodeUint32(raw) and 0xffffffffL
+                                    val bits = (0..31).filter { (mask and (1L shl it)) != 0L }
+                                    log("$stage D0A4\n0x${mask.toString(16).padStart(8, '0')}\nbit $bits")
+                                } else {
+                                    log("$stage D0A4 长度 ${raw.size}")
+                                }
+                            } catch (e: PtpResponseException) {
+                                log("$stage D0A4 返回 0x${e.code.toString(16)}")
+                            }
+                        }
                         "断开" -> break
                         "停止取景" -> stopStream()
                         "归还控制" -> {

@@ -38,12 +38,12 @@ class MonitorActivity : ComponentActivity() {
     private var waiting = false
     private var reconnect = false
     private var album = false
-    private var index = 0
+    private var selection = PhotoSelection()
+    private var hasOlder = false
     private var count = 0
     private var autoReview = false
     private var viewRevision = 0
     private var overlayRevision = 0
-    private var rawStill: ByteArray? = null
     private var lastNotice = 0L
     private fun dp(v: Int) = (resources.displayMetrics.density * v).toInt()
     private fun now() = SystemClock.elapsedRealtime()
@@ -80,7 +80,6 @@ class MonitorActivity : ComponentActivity() {
         album = false
         viewRevision++
         screen.reset()
-        rawStill = null
         empty.isVisible = true
         hint.text = message
         state.text = "NICO   /   STUDIO"
@@ -89,10 +88,10 @@ class MonitorActivity : ComponentActivity() {
     }
     private fun showAlbum(on: Boolean) {
         album = on
-        index = 0
+        selection = PhotoSelection()
+        hasOlder = true
         count = 0
         viewRevision++
-        rawStill = null
         screen.frame = null
         screen.reset()
         stats.text = ""
@@ -100,6 +99,15 @@ class MonitorActivity : ComponentActivity() {
         bar(true)
         tools()
         bottom.scrollTo(0, 0)
+    }
+    private fun movePhoto(delta: Int) {
+        if (!album) return
+        if (!selection.move(delta, count, hasOlder)) {
+            note(if (delta < 0) "已到最新" else "没有更早的照片")
+            return
+        }
+        screen.reset()
+        if (selection.pendingAdvance) state.text = "读取更早的照片…"
     }
     private fun tools() {
         row.removeAllViews()
@@ -116,12 +124,9 @@ class MonitorActivity : ComponentActivity() {
         }
         if (album) {
             key("返回取景", true) { showAlbum(false) }
-            key("较新") {
-                if (index > 0) { index--; screen.reset() } else note("已到最新")
-            }
-            key("较早") {
-                if (index + 1 < count) { index++; screen.reset() } else note("没有更早的照片")
-            }
+            key("‹ 较新") { movePhoto(-1) }
+            key("较早 ›") { movePhoto(1) }
+            key("高清") { selection.detail() }
         } else key("回看") { showAlbum(true) }
         key("${screen.ratio.toString().removeSuffix(".0")}×", screen.ratio != 1f) {
             val values = listOf(1f, 1.33f, 1.5f, 1.8f, 2f)
@@ -161,6 +166,7 @@ class MonitorActivity : ComponentActivity() {
             peak = prefs.getBoolean("peak", false)
             zebra = prefs.getBoolean("zebra", false)
             histogram = prefs.getBoolean("hist", false)
+            turnPage = { movePhoto(it) }
             tap = { if (!empty.isVisible) bar(!this@MonitorActivity.top.isVisible) }
         }
         autoReview = prefs.getBoolean("auto", false)
@@ -295,75 +301,107 @@ class MonitorActivity : ComponentActivity() {
     // Only this coroutine owns the PTP session. Leave card browsing at a transaction boundary.
     private suspend fun browse(s: PtpSession, rev: Int) {
         fun here() = album && rev == viewRevision
-        val photos = mutableListOf<PtpObjectInfo>()
-        val seen = mutableSetOf<Long>()
-        for (sid in s.getStorageIds()) {
-            val parents = ArrayDeque<Long>()
-            parents.addLast(0L)
-            while (parents.isNotEmpty() && here()) {
-                val dr = s.sendCommandReadAllData(PtpConstants.OP_GET_OBJECT_HANDLES,
-                    listOf(sid,0L,parents.removeFirst()))
-                if (dr.response.code != PtpConstants.RC_OK || dr.payload.size < 4) continue
-                val buf = ByteBuffer.wrap(dr.payload).order(ByteOrder.LITTLE_ENDIAN)
-                val n = buf.int.coerceIn(0,buf.remaining()/4)
-                for (i in 0 until n) {
-                    if (!here()) return
-                    val id = buf.int.toLong() and 0xffffffffL
-                    if (!seen.add(id)) continue
-                    val info = try { s.getObjectInfo(id) } catch (_: PtpResponseException) { continue }
-                    if (!here()) return
-                    if (info.objectFormat == PtpConstants.OBJ_FORMAT_ASSOCIATION) parents.addLast(id)
-                    else if (info.filename.substringAfterLast('.').lowercase() in setOf("jpg","jpeg","nef")) photos.add(info)
-                    if (seen.size % 20 == 0) state.text = "正在读取存储卡   ·   ${photos.size} 张"
-                }
+        val pick = selection
+        val cursor = RecentPhotos(s.getStorageIds(), { sid, parent ->
+            val reply = s.sendCommandReadAllData(PtpConstants.OP_GET_OBJECT_HANDLES, listOf(sid,0L,parent))
+            if (reply.response.code != PtpConstants.RC_OK || reply.payload.size < 4) longArrayOf()
+            else {
+                val buf = ByteBuffer.wrap(reply.payload).order(ByteOrder.LITTLE_ENDIAN)
+                LongArray(buf.int.coerceIn(0,buf.remaining()/4)) { buf.int.toLong() and 0xffffffffL }
             }
+        }, { handle ->
+            try { s.getObjectInfo(handle) } catch (_: PtpResponseException) { null }
+        })
+        val thumbs = android.util.LruCache<Long,ByteArray>(12)
+        suspend fun thumbnail(id: Long): ByteArray? {
+            thumbs.get(id)?.let { return it }
+            return try {
+                s.getThumb(id).also { if (it.size <= 512 * 1024) thumbs.put(id,it) }
+            } catch (_: PtpResponseException) { null }
         }
-        if (!here()) return
-        photos.sortWith(compareByDescending<PtpObjectInfo> { it.captureDate }.thenByDescending { it.filename })
-        count = photos.size
-        if (count == 0) {
-            note("没有可读取的照片，请检查存储卡")
-            showAlbum(false)
-            return
+        var page = 1
+        var displayed = -1
+        var drawnOverlay = -1
+        var displayedId = -1L
+        var fullData: ByteArray? = null
+        var fullId = -1L
+        var prefetched = -1
+        fun updateCounter() {
+            stats.text = if (count == 0) "" else "${pick.index+1} / $count" + if (hasOlder) "+" else ""
         }
-        var loaded = -1
-        var rendered = -1
         while (here()) {
-            val pos = index
-            val info = photos[pos]
-            if (pos != loaded) {
-                state.text = "读取   ·   ${info.filename}"
-                stats.text = "${pos+1} / $count"
-                screen.frame = null
-                rawStill = null
-                var full = false
-                if (info.objectFormat == PtpConstants.OBJ_FORMAT_JPEG && info.objectSize in 1L..16777216L) {
-                    try {
-                        val bytes = s.getPartialObject(info.handle,0L,info.objectSize)
-                        if (bytes.size.toLong() == info.objectSize) {
-                            rawStill = bytes
-                            full = true
-                        }
-                    } catch (_: PtpResponseException) { /* use thumbnail below */ }
+            // Show one frame before filling the first page. A new page is requested only at its edge.
+            if (page > 0 || pick.pendingAdvance) {
+                val first = page == 1
+                val before = cursor.photos.size
+                cursor.nextPage(if (first) 1 else if (page == 9) 9 else 10) { here() }
+                if (!here()) return
+                count = cursor.photos.size
+                hasOlder = cursor.more
+                page = if (first && count == 1 && hasOlder) 9 else 0
+                if (!first || count == 0) pick.finishPage(count)
+                updateCounter()
+                if (count == 0 && !hasOlder) {
+                    note("没有可读取的照片，请检查存储卡")
+                    showAlbum(false)
+                    return
                 }
-                if (!here()) return
-                if (!full) rawStill = try { s.getThumb(info.handle) } catch (_: PtpResponseException) { null }
-                if (!here()) return
-                val kind = if (full) "JPEG" else "缩略图"
-                state.text = "$kind   ·   ${info.filename}"
-                loaded = pos
-                rendered = -1
-            }
-            if (rendered != overlayRevision && loaded == index) {
-                rendered = overlayRevision
-                val picture = rawStill?.let { decode(it) }
-                if (!here()) return
-                if (pos == index) {
-                    screen.frame = picture
-                    if (picture == null) state.text = "无法解码   ·   ${info.filename}"
+                if (count == before && hasOlder) {
+                    state.text = "本批无照片，点「较早」继续"
+                } else if (count == before && !hasOlder) {
+                    note("没有更早的照片")
+                    displayed = -1
                 }
             }
-            delay(55)
+            if (count == 0) { delay(40); continue }
+            val pos = pick.index
+            val ticket = pick.generation
+            val overlay = overlayRevision
+            val item = cursor.photos[pos]
+            val id = item.handle
+            fun current() = here() && ticket == pick.generation && !pick.pendingAdvance
+            if (displayed != ticket || drawnOverlay != overlay || displayedId != id) {
+                updateCounter()
+                state.text = "读取   ·   ${item.filename}"
+                if (displayedId != id) {
+                    screen.frame = null
+                    fullData = null
+                    fullId = -1L
+                }
+                val preview = thumbnail(id)
+                if (!current()) continue
+                val canRead = item.objectFormat == PtpConstants.OBJ_FORMAT_JPEG && item.objectSize in 1L..16777216L
+                if ((pick.hd || preview == null || preview.isEmpty()) && fullId != id && canRead && current()) {
+                    state.text = "读取高清   ·   ${item.filename}"
+                    val bytes = try { s.getPartialObject(id,0L,item.objectSize) }
+                        catch (_: PtpResponseException) { null }
+                    if (!current()) continue
+                    if (bytes != null && bytes.size.toLong() == item.objectSize) {
+                        fullId = id
+                        fullData = bytes
+                    }
+                }
+                val full = fullId == id && pick.hd
+                val data = if (full || preview == null || preview.isEmpty()) fullData else preview
+                val picture = data?.let { decode(it) }
+                if (!current() || overlayRevision != overlay) continue
+                screen.frame = picture
+                val kind = when {
+                    picture == null -> "无法解码"
+                    data === fullData -> "JPEG"
+                    pick.hd -> "仅缩略图"
+                    else -> "预览"
+                }
+                state.text = "$kind   ·   ${item.filename}"
+                displayed = ticket
+                displayedId = id
+                drawnOverlay = overlay
+                if (page == 9) continue
+            } else if (prefetched != ticket && pos+1 < count) {
+                prefetched = ticket
+                thumbnail(cursor.photos[pos+1].handle)
+            }
+            delay(25)
         }
     }
 
@@ -415,7 +453,6 @@ class MonitorActivity : ComponentActivity() {
                             if (album && rev == viewRevision) showAlbum(false)
                         }
                     }
-                    rawStill = null
                     if (!album) { state.text = "正在恢复取景…"; stats.text = "" }
                     drainEvents = true
                     continue

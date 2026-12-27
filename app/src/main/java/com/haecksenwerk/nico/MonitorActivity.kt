@@ -55,7 +55,7 @@ class MonitorActivity : ComponentActivity() {
         status = TextView(this).apply { setTextColor(-1); textSize = 13f }
         panel.addView(status)
         log("连接后先观察机身")
-        for (name in listOf("连接", "A 直接取景", "REC 诊断", "停止取景", "断开", "2× / 1×", "B PC 取景", "归还控制")) {
+        for (name in listOf("连接", "REC 诊断", "应用模式 9435", "A 直接取景", "停止取景", "退出应用模式", "断开", "2× / 1×", "备用 D1F0")) {
             panel.addView(Button(this).apply {
                 text = name
                 setOnClickListener {
@@ -91,16 +91,55 @@ class MonitorActivity : ComponentActivity() {
             val transport = PtpTransport(usb, device)
             val s = PtpSession(transport)
             var opened = false
-            var pc = false
             var live = false
+            // Track only transitions made by this session. Never request PC control.
+            var appPath = 0
+            suspend fun readApp(): Int? {
+                try {
+                    val raw = s.getDevicePropValue(0xD1F0)
+                    val value = raw.singleOrNull()?.toInt()?.and(255)
+                    log("D1F0 = ${value ?: "?"}")
+                    return value
+                } catch (e: PtpResponseException) {
+                    log("D1F0 RC 0x${e.code.toString(16)}")
+                    return null
+                }
+            }
             var frames = 0
             var misses = 0
             fun ok(label: String, code: Int): Boolean {
                 log("$label 0x${code.toString(16)}")
                 return code == PtpConstants.RC_OK
             }
-            suspend fun release() {
-                if (pc && ok("Mode 0", s.changeCameraMode(0))) pc = false
+            suspend fun switchApp(path: Int, enable: Boolean) {
+                if (live) { log("请先停止取景"); return }
+                if (enable) {
+                    if (appPath != 0) { log("请先退出应用模式"); return }
+                    val before = readApp()
+                    if (before == 1) { log("已处于应用模式"); return }
+                    if (before != 0 && (before != null || path == 0xD1F0)) {
+                        log("无法确认原值，跳过"); return
+                    }
+                }
+                val value = if (enable) 1L else 0L
+                withContext(NonCancellable) {
+                    when (path) {
+                        0x9435 -> {
+                            val rc = s.sendCommand(path, listOf(value)).code
+                            if (!ok("9435($value)", rc)) return@withContext
+                        }
+                        0xD1F0 -> try {
+                            s.setDevicePropValueRaw(path, value, 0x0002)
+                            log("D1F0($value) OK")
+                        } catch (e: PtpResponseException) {
+                            log("写 D1F0 RC 0x${e.code.toString(16)}")
+                            return@withContext
+                        }
+                        else -> return@withContext
+                    }
+                    appPath = if (enable) path else 0
+                    delay(300)
+                }
             }
             suspend fun stopStream() {
                 if (live && ok("End", s.sendCommand(PtpConstants.OP_NIKON_END_LIVEVIEW).code)) {
@@ -115,8 +154,12 @@ class MonitorActivity : ComponentActivity() {
                 while (isActive) {
                     val action = if (live) commands.tryReceive().getOrNull() else commands.receive()
                     when (action) {
+                        "应用模式 9435" -> switchApp(0x9435, true)
+                        "备用 D1F0" -> switchApp(0xD1F0, true)
+                        "退出应用模式" -> switchApp(appPath, false)
                         "REC 诊断" -> {
-                            val stage = (if (pc) "PC" else "机身") + (if (live) "/LV" else "/待机")
+                            readApp()
+                            val stage = (if (appPath != 0) "APP" else "机身") + (if (live) "/LV" else "/待机")
                             try {
                                 // Nikon MovRecProhibitCondition is a little-endian UINT32.
                                 // Keep unknown bits intact. No application mode or property writes.
@@ -134,19 +177,10 @@ class MonitorActivity : ComponentActivity() {
                         }
                         "断开" -> break
                         "停止取景" -> stopStream()
-                        "归还控制" -> {
-                            if (!pc) log("未请求 PC 控制") else release()
-                            frames = 0
-                            preview.setImageDrawable(null)
-                        }
-                        "A 直接取景", "B PC 取景" -> {
-                            if (pc || live) { log("请断开再连接"); continue }
-                            if (action.startsWith("B")) {
-                                pc = ok("Mode 1", s.changeCameraMode(1))
-                                if (!pc) continue
-                            }
+                        "A 直接取景" -> {
+                            if (live) continue
                             live = ok("Start", s.startLiveView())
-                            if (!live) release()
+                            if (!live) log("取景未启动")
                             frames = 0
                             misses = 0
                             delay(300)
@@ -182,7 +216,7 @@ class MonitorActivity : ComponentActivity() {
             } finally {
                 withContext(NonCancellable) {
                     runCatching { stopStream() }.onFailure { log("End failed") }
-                    runCatching { release() }.onFailure { log("Mode 0 failed") }
+                    if (appPath != 0) runCatching { switchApp(appPath, false) }.onFailure { log("退出应用模式失败") }
                     if (opened) runCatching { ok("Close", s.closeSession().code) }
                         .onFailure { log("Close failed") }
                     withContext(Dispatchers.IO) { transport.close() }

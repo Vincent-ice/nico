@@ -53,6 +53,10 @@ internal class ScopeView(context: Context) : View(context) {
     private var zoom = 1f
     private var dx = 0f
     private var dy = 0f
+    var turnPage: (Int) -> Unit = {}
+    private var startedZoomed = false
+    private var downX = 0f
+    private var downY = 0f
     private var pinched = false
     fun reset() { zoom = 1f; dx = 0f; dy = 0f; invalidate() }
     fun zoomed() = zoom > 1f
@@ -83,10 +87,20 @@ internal class ScopeView(context: Context) : View(context) {
         }
     })
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) pinched = false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            downX = event.x
+            downY = event.y
+            pinched = false
+            startedZoomed = zoomed()
+        }
         if (event.pointerCount > 1) pinched = true
         pinch.onTouchEvent(event)
         gestures.onTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_UP && !pinched && !startedZoomed && !zoomed()) {
+            val delta = event.x - downX
+            if (abs(delta) >= 48f * density && abs(delta) > abs(event.y - downY) * 1.4f)
+                turnPage(if (delta < 0f) 1 else -1)
+        }
         return true
     }
     override fun performClick(): Boolean { super.performClick(); tap(); return true }

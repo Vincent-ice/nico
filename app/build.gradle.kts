@@ -17,11 +17,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.haecksenwerk.nico.z30"
+        applicationId = "com.haecksenwerk.nico.studio"
         minSdk = 24
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.0.5"
+        versionCode = 100
+        versionName = "1.0.0"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

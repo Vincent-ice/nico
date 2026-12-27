@@ -17,7 +17,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "build-tools;37.0.0"'
+      - run: |
+          ls "$ANDROID_HOME/platforms"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list | grep -E 'platforms;android-3[67]|build-tools;3[67]' || true
       - run: bash gradlew :app:assembleDebug :app:testDebugUnitTest --stacktrace
       - uses: actions/upload-artifact@v4
         with:

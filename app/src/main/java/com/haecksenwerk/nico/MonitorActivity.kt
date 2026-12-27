@@ -15,7 +15,7 @@ import kotlinx.coroutines.channels.Channel
 
 class MonitorActivity : ComponentActivity() {
     private val usb by lazy { getSystemService(UsbManager::class.java)!! }
-    private val commands = Channel<String>(Channel.CONFLATED)
+    private val commands = Channel<String>(Channel.BUFFERED)
     private lateinit var status: TextView
     private lateinit var preview: ImageView
     private val sessionLog = ArrayDeque<String>()
@@ -58,7 +58,7 @@ class MonitorActivity : ComponentActivity() {
         status = TextView(this).apply { setTextColor(-1); textSize = 13f }
         panel.addView(status)
         log("连接后先观察机身")
-        for (name in listOf("连接", "REC 诊断", "A 直接取景", "停止取景", "PC 接管", "应用模式 9435", "归还机身", "退出应用模式", "断开", "2× / 1×", "复制日志")) {
+        for (name in listOf("连接", "REC 诊断", "A 直接取景", "试录 5 秒", "停止录像", "停止取景", "PC 接管", "应用模式 9435", "归还机身", "退出应用模式", "断开", "2× / 1×", "复制日志")) {
             panel.addView(Button(this).apply {
                 text = name
                 setOnClickListener {
@@ -68,6 +68,18 @@ class MonitorActivity : ComponentActivity() {
                             clipboard?.setPrimaryClip(android.content.ClipData.newPlainText(
                                 "Z30", sessionLog.joinToString("\n")
                             ))
+                        }
+                        "试录 5 秒" -> {
+                            val session = worker
+                            if (session?.isActive == true) {
+                                android.app.AlertDialog.Builder(this@MonitorActivity)
+                                    .setTitle("在 Z30 存储卡上试录？")
+                                    .setMessage("确认相机处于视频待机且未录像。约 5 秒后发送停止请求。请检查机身是否停止、写卡是否结束。")
+                                    .setNegativeButton("取消", null)
+                                    .setPositiveButton("开始试录") { _, _ ->
+                                        if (worker === session && session.isActive) commands.trySend(name)
+                                    }.show()
+                            } else log("请先连接")
                         }
                         "连接" -> connect()
                         "2× / 1×" -> {
@@ -104,6 +116,13 @@ class MonitorActivity : ComponentActivity() {
             // The baseline monitor never requests PC control. Only the explicit PC test does.
             var pc = false
             var appPath = 0
+            var movieOps = false
+            var events = false
+            var pendingStop = false
+            var stopAt = Long.MAX_VALUE
+            var lastPoll = 0L
+            var initialFrames = 0
+            var complete = false
             // DeviceInfo: log only relevant operation flags, never serial numbers.
             suspend fun capabilities() {
                 val data = s.getDeviceInfo()
@@ -115,6 +134,8 @@ class MonitorActivity : ComponentActivity() {
                     val count = buf.int
                     require(count in 0..(buf.remaining() / 2))
                     val ops = List(count) { buf.short.toInt() and 65535 }.toSet()
+                    movieOps = 0x920A in ops && 0x920B in ops
+                    events = PtpConstants.OP_NIKON_GET_EVENT in ops
                     val flags = listOf(0x9435, 0x90C2, 0x9201, 0x920A, 0x920B, 0x9439)
                     log("1001 OP " + flags.joinToString(" ") {
                         it.toString(16) + if (it in ops) "+" else "-"
@@ -168,6 +189,43 @@ class MonitorActivity : ComponentActivity() {
                     }
                 }
             }
+            suspend fun movieEvents() {
+                if (!events) return
+                for ((code, param) in s.getNikonEvents()) {
+                    if (code !in listOf(0xC105, 0xC108, 0xC10A)) continue
+                    log("事件 ${code.toString(16)} p=${param.toUInt().toString(16)}")
+                    if (code == 0xC108 || code == 0xC105) {
+                        complete = code == 0xC108
+                        pendingStop = false
+                        stopAt = Long.MAX_VALUE
+                    }
+                }
+            }
+            suspend fun stopMovie() {
+                if (!pendingStop) return
+                withContext(NonCancellable) {
+                    stopAt = Long.MAX_VALUE
+                    log("试录期间预览帧数 ${frames - initialFrames}")
+                    for (attempt in 1..3) {
+                        val rc = s.sendCommand(0x920B).code
+                        if (ok("920B", rc)) {
+                            pendingStop = false
+                            break
+                        }
+                        if (rc != 0x2019) break
+                        delay(300)
+                    }
+                    if (!pendingStop && events) {
+                        val end = android.os.SystemClock.elapsedRealtime() + 4500
+                        while (!complete && android.os.SystemClock.elapsedRealtime() < end) {
+                            delay(250)
+                            movieEvents()
+                        }
+                    }
+                    if (pendingStop) log("停止未确认，请重试停止并检查机身")
+                    else if (!complete) log("未收到 C108，请检查机身写卡状态")
+                }
+            }
             suspend fun stopStream() {
                 if (live && ok("End", s.sendCommand(PtpConstants.OP_NIKON_END_LIVEVIEW).code)) {
                     live = false
@@ -180,8 +238,39 @@ class MonitorActivity : ComponentActivity() {
                 if (!opened) return@launch
                 capabilities()
                 while (isActive) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (pendingStop && now >= stopAt) stopMovie()
+                    if (pendingStop && now - lastPoll >= 600) {
+                        lastPoll = now
+                        movieEvents()
+                    }
                     val action = if (live) commands.tryReceive().getOrNull() else commands.receive()
+                    if (pendingStop && action != null && action != "停止录像") {
+                        log("请先停止录像")
+                        continue
+                    }
                     when (action) {
+                        "试录 5 秒" -> {
+                            if (!movieOps || !live || pc || frames == 0) {
+                                log("需支持 920A/B 且 A 取景有画面")
+                                continue
+                            }
+                            val selector = s.getDevicePropValue(0xD1A6).singleOrNull()?.toInt()
+                            if (selector != 1) { log("请切到视频模式"); continue }
+                            log("事件轮询=$events")
+                            if (events) s.getNikonEvents() // discard old notifications
+                            complete = false
+                            withContext(NonCancellable) {
+                                pendingStop = ok("920A", s.sendCommand(0x920A).code)
+                                if (pendingStop) {
+                                    initialFrames = frames
+                                    stopAt = android.os.SystemClock.elapsedRealtime() + 5000
+                                    log("已接受，等待机身确认")
+                                }
+                            }
+                            if (!pendingStop) snapshot("920A拒绝后")
+                        }
+                        "停止录像" -> if (pendingStop) stopMovie() else log("无本次试录待停止")
                         "应用模式 9435" -> { switchApp(true); snapshot("9435请求后") }
                         "PC 接管" -> { switchPc(true); snapshot("接管请求后") }
                         "归还机身" -> { switchPc(false); snapshot("归还请求后") }
@@ -231,6 +320,7 @@ class MonitorActivity : ComponentActivity() {
                 log(e.message ?: "USB error")
             } finally {
                 withContext(NonCancellable) {
+                    if (pendingStop) runCatching { stopMovie() }.onFailure { log("请检查机身录像状态") }
                     runCatching { stopStream() }.onFailure { log("End failed") }
                     if (appPath != 0) runCatching { switchApp(false) }.onFailure { log("退出应用模式失败") }
                     if (pc) runCatching { switchPc(false) }.onFailure { log("归还失败") }

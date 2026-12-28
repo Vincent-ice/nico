@@ -152,8 +152,8 @@ internal class ScopeView(context: Context) : View(context) {
         pen.style = Paint.Style.FILL
         if (histogram && f.bins != null) {
             val d = density
-            val left = width - 152*d
-            val bottom = height - 62*d
+            val left = 18*d
+            val bottom = height - 68*d
             pen.color = 0xAC101215.toInt()
             canvas.drawRoundRect(left-6*d, bottom-62*d, left+134*d, bottom+6*d, 6*d, 6*d, pen)
             val maxBin = (f.bins.maxOrNull() ?: 1).coerceAtLeast(1)

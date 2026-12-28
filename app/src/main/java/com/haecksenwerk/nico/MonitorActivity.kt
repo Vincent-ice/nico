@@ -24,6 +24,57 @@ class MonitorActivity : ComponentActivity() {
     private val amber = 0xFFFFC566.toInt()
     private val night = 0xFF14171B.toInt()
     private lateinit var screen: ScopeView
+    private lateinit var rail: LinearLayout
+    private lateinit var toolPanel: ScrollView
+    private lateinit var badge: TextView
+    private lateinit var progress: TextView
+    private data class Export(val photo: PtpObjectInfo, val ratio: Float)
+    private var request: Export? = null
+    private var displayedPhoto: PtpObjectInfo? = null
+    private val legacyPermission = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted && album) requestSave() else note("未保存，请授予照片写入权限")
+    }
+    private fun requestSave() {
+        if (request != null) return
+        val photo = displayedPhoto ?: return note("请等待照片加载")
+        if (Build.VERSION.SDK_INT < 29 && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            legacyPermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+        request = Export(photo,screen.ratio)
+        progress.text = "读取 ${photo.filename} …"
+        progress.isVisible = true
+        bar(true)
+    }
+    private suspend fun exportPhoto(s: PtpSession, task: Export) {
+        val photo = task.photo
+        try {
+            val source = java.io.File.createTempFile("camera-", ".tmp",cacheDir)
+            try {
+                withContext(Dispatchers.IO) {
+                    val size = source.outputStream().buffered().use { s.downloadObject(photo.handle,it) }
+                    check(size > 0 && (photo.objectSize !in 1L..0xfffffffeL || size == photo.objectSize)) {
+                        "原图传输不完整"
+                    }
+                }
+                progress.text = "反挤压 ${task.ratio}×   ·   正在保存…"
+                val label = withContext(Dispatchers.IO) {
+                    PhotoExport.save(applicationContext,source,photo.filename,task.ratio)
+                }
+                Toast.makeText(this,"已保存至 Pictures/NICO Studio\n$label",Toast.LENGTH_LONG).show()
+            } finally { source.delete() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Toast.makeText(this,"未保存 · ${e.message}",Toast.LENGTH_LONG).show()
+        } finally {
+            request = null
+            progress.isVisible = false
+        }
+    }
     private lateinit var top: LinearLayout
     private lateinit var bottom: HorizontalScrollView
     private lateinit var row: LinearLayout
@@ -64,8 +115,9 @@ class MonitorActivity : ComponentActivity() {
     private fun chip(s: String, selected: Boolean, click: () -> Unit) = textView(s).apply {
         setTextColor(if (selected) night else Color.WHITE)
         background = GradientDrawable().apply {
-            cornerRadius = dp(10).toFloat()
-            setColor(if (selected) amber else 0xEC26292E.toInt())
+            cornerRadius = dp(6).toFloat()
+            setColor(if (selected) amber else 0xDB15191F.toInt())
+            setStroke(dp(1), if (selected) amber else 0x55546170)
         }
         layoutParams = LinearLayout.LayoutParams(-2, dp(44)).apply { marginEnd = dp(6) }
         minWidth = dp(48)
@@ -73,9 +125,14 @@ class MonitorActivity : ComponentActivity() {
     }
     private fun bar(show: Boolean) {
         top.isVisible = show
+        toolPanel.isVisible = show && !empty.isVisible
         bottom.isVisible = show && !empty.isVisible
     }
     private fun idle(message: String) {
+        request = null
+        displayedPhoto = null
+        progress.isVisible = false
+        badge.text = "  USB  "
         screen.frame = null
         album = false
         viewRevision++
@@ -87,6 +144,9 @@ class MonitorActivity : ComponentActivity() {
         bar(true)
     }
     private fun showAlbum(on: Boolean) {
+        if (request != null) return note("正在保存，请稍候")
+        displayedPhoto = null
+        badge.text = if (on) "  SD  " else "  LIVE  "
         album = on
         selection = PhotoSelection()
         hasOlder = true
@@ -101,18 +161,37 @@ class MonitorActivity : ComponentActivity() {
         bottom.scrollTo(0, 0)
     }
     private fun movePhoto(delta: Int) {
-        if (!album) return
+        if (!album || request != null) return
         if (!selection.move(delta, count, hasOlder)) {
             note(if (delta < 0) "已到最新" else "没有更早的照片")
             return
         }
+        displayedPhoto = null
         screen.reset()
         if (selection.pendingAdvance) state.text = "读取更早的照片…"
     }
     private fun tools() {
+        rail.removeAllViews()
         row.removeAllViews()
         fun key(label: String, selected: Boolean = false, action: () -> Unit) {
-            row.addView(chip(label, selected, action))
+            row.addView(chip(label, selected) { if (request == null) action() })
+        }
+        fun side(label: String, selected: Boolean, action: () -> Unit) {
+            val color = if (selected) amber else 0xFFE4E9EF.toInt()
+            val mark = ScopeMark(label,color).apply { setBounds(0,0,dp(21),dp(21)) }
+            rail.addView(textView(label,10f).apply {
+                setTextColor(color)
+                setPadding(0,dp(5),0,dp(4))
+                setCompoundDrawables(null,mark,null,null)
+                compoundDrawablePadding = dp(2)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(7).toFloat()
+                    setColor(if (selected) 0xEA392B18.toInt() else 0xDA101419.toInt())
+                    setStroke(dp(1),if (selected) amber else 0x404D5560)
+                }
+                isSelected = selected
+                setOnClickListener { if (request == null) action() }
+            }, LinearLayout.LayoutParams(dp(50),dp(50)).apply { bottomMargin = dp(4) })
         }
         fun save() {
             prefs.edit().putFloat("ratio", screen.ratio).putFloat("guide", screen.guide)
@@ -123,11 +202,12 @@ class MonitorActivity : ComponentActivity() {
             tools()
         }
         if (album) {
-            key("返回取景", true) { showAlbum(false) }
+            key("保存到手机", true) { requestSave() }
+            key("取景") { showAlbum(false) }
             key("‹ 较新") { movePhoto(-1) }
             key("较早 ›") { movePhoto(1) }
             key("高清") { selection.detail() }
-        } else key("回看") { showAlbum(true) }
+        } else side("回看",false) { showAlbum(true) }
         key("${screen.ratio.toString().removeSuffix(".0")}×", screen.ratio != 1f) {
             val values = listOf(1f, 1.33f, 1.5f, 1.8f, 2f)
             android.app.AlertDialog.Builder(this).setTitle("反挤压倍率")
@@ -141,10 +221,10 @@ class MonitorActivity : ComponentActivity() {
             screen.guide = when (screen.guide) { 0f -> 2.39f; 2.39f -> 16f/9; else -> 0f }
             save()
         }
-        key("九宫格", screen.grid) { screen.grid = !screen.grid; save() }
-        key("峰值", screen.peak) { screen.peak = !screen.peak; overlayRevision++; save() }
-        key("斑马 95%", screen.zebra) { screen.zebra = !screen.zebra; overlayRevision++; save() }
-        key("直方图", screen.histogram) { screen.histogram = !screen.histogram; overlayRevision++; save() }
+        side("网格", screen.grid) { screen.grid = !screen.grid; save() }
+        side("峰值", screen.peak) { screen.peak = !screen.peak; overlayRevision++; save() }
+        side("斑马", screen.zebra) { screen.zebra = !screen.zebra; overlayRevision++; save() }
+        side("直方图", screen.histogram) { screen.histogram = !screen.histogram; overlayRevision++; save() }
         if (!album) key("拍后回显", autoReview) { autoReview = !autoReview; save() }
         key("断开") {
             manualStop = true
@@ -167,7 +247,7 @@ class MonitorActivity : ComponentActivity() {
             zebra = prefs.getBoolean("zebra", false)
             histogram = prefs.getBoolean("hist", false)
             turnPage = { movePhoto(it) }
-            tap = { if (!empty.isVisible) bar(!this@MonitorActivity.top.isVisible) }
+            tap = { if (request == null && !empty.isVisible) bar(!this@MonitorActivity.top.isVisible) }
         }
         autoReview = prefs.getBoolean("auto", false)
         root.addView(screen, FrameLayout.LayoutParams(-1,-1))
@@ -180,31 +260,69 @@ class MonitorActivity : ComponentActivity() {
         }
         top = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0xA5000000.toInt())
+            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xE4080B10.toInt(),0x7406090C))
         }
         state = textView("", 13f).apply {
             setTextColor(amber); gravity = Gravity.START or Gravity.CENTER_VERTICAL
             setSingleLine(true)
             ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
         }
-        stats = textView("", 12f)
+        stats = textView("", 12f).apply { typeface = Typeface.MONOSPACE }
+        badge = textView("  USB  ",11f).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0,0,0,0)
+            setTextColor(night)
+            background = GradientDrawable().apply { cornerRadius = dp(3).toFloat(); setColor(0xFF75ECC1.toInt()) }
+        }
+        top.addView(badge,LinearLayout.LayoutParams(-2,dp(19)).apply { marginStart = dp(12) })
         top.addView(state, LinearLayout.LayoutParams(0,-1,1f))
         top.addView(stats)
-        chrome.addView(top, FrameLayout.LayoutParams(-1,dp(38),Gravity.TOP))
-        row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10),0,dp(4),0) }
+        chrome.addView(top, FrameLayout.LayoutParams(-1,dp(32),Gravity.TOP))
+        row = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(dp(10),0,dp(4),0) }
         bottom = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
-            setBackgroundColor(0xAA000000.toInt())
+            isFillViewport = true
+            background = GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,intArrayOf(0xDD06080A.toInt(),0x00000000))
             addView(row, ViewGroup.LayoutParams(-2,-1))
         }
         chrome.addView(bottom, FrameLayout.LayoutParams(-1,dp(56),Gravity.BOTTOM))
+        rail = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        toolPanel = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(rail)
+        }
+        chrome.addView(toolPanel, FrameLayout.LayoutParams(dp(50),-2,Gravity.END or Gravity.CENTER_VERTICAL).apply {
+            marginEnd = dp(10); topMargin = dp(38); bottomMargin = dp(62)
+        })
+        progress = textView("",14f).apply {
+            setTextColor(amber)
+            background = GradientDrawable().apply {
+                setColor(0xF0121519.toInt()); cornerRadius = dp(8).toFloat()
+            }
+            isVisible = false
+        }
+        chrome.addView(progress, FrameLayout.LayoutParams(-2,dp(48),Gravity.CENTER))
         empty = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
-        empty.addView(textView("连接尼康 Z 30", 24f))
+        empty.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(0xFF10161C.toInt(),0xFF06080B.toInt())).apply {
+            gradientType = GradientDrawable.RADIAL_GRADIENT
+            gradientRadius = dp(300).toFloat()
+        }
+        empty.addView(ImageView(this).apply { setImageDrawable(ScopeMark("取景",amber)) },
+            LinearLayout.LayoutParams(dp(56),dp(56)))
+        empty.addView(textView("NICO  STUDIO",22f).apply {
+            letterSpacing = 0.15f; typeface = Typeface.DEFAULT_BOLD
+        })
+        empty.addView(textView("Z 30    /    USB MONITOR",11f).apply {
+            setTextColor(amber); typeface = Typeface.MONOSPACE
+        })
         hint = textView("",14f).apply { setTextColor(0xFFB8C2D0.toInt()) }
-        empty.addView(hint, LinearLayout.LayoutParams(-1, dp(64)))
+        empty.addView(hint, LinearLayout.LayoutParams(-1, dp(52)))
         connectKey = chip("  连接相机  ",true) { manualStop = false; connect() }
         empty.addView(connectKey)
         chrome.addView(empty, FrameLayout.LayoutParams(-1,-1))
+        top.bringToFront()
         setContentView(root)
         WindowCompat.getInsetsController(window,root).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -330,6 +448,11 @@ class MonitorActivity : ComponentActivity() {
             stats.text = if (count == 0) "" else "${pick.index+1} / $count" + if (hasOlder) "+" else ""
         }
         while (here()) {
+            val task = request
+            if (task != null) {
+                exportPhoto(s,task)
+                continue
+            }
             // Show one frame before filling the first page. A new page is requested only at its edge.
             if (page > 0 || pick.pendingAdvance) {
                 val first = page == 1
@@ -364,6 +487,7 @@ class MonitorActivity : ComponentActivity() {
                 updateCounter()
                 state.text = "读取   ·   ${item.filename}"
                 if (displayedId != id) {
+                    displayedPhoto = null
                     screen.frame = null
                     fullData = null
                     fullId = -1L
@@ -386,6 +510,7 @@ class MonitorActivity : ComponentActivity() {
                 val picture = data?.let { decode(it) }
                 if (!current() || overlayRevision != overlay) continue
                 screen.frame = picture
+                displayedPhoto = if (picture == null) null else item
                 val kind = when {
                     picture == null -> "无法解码"
                     data === fullData -> "JPEG"
@@ -487,7 +612,8 @@ class MonitorActivity : ComponentActivity() {
                 restarts = 0
                 missed = 0
                 if (empty.isVisible) { empty.isVisible = false; bar(true) }
-                state.text = "●  LIVE    /    Z 30"
+                badge.text = "  LIVE  "
+                state.text = "Z 30    /    USB"
                 screen.frame = image
                 frames++
                 val elapsed = now()-since
